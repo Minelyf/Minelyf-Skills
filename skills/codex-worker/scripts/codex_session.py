@@ -44,6 +44,11 @@ def parse_args():
             command.add_argument("--task", required=True, help="name used to look up the session")
         if action == "start":
             command.add_argument("--cwd", type=Path, help="workspace for the new session")
+            command.add_argument(
+                "--result-file",
+                type=Path,
+                help="file whose first line is the task status, shown by list and show",
+            )
         if action == "resume":
             command.add_argument("--session-id", type=session_uuid, help="override the saved UUID")
         if action in ("start", "resume"):
@@ -71,6 +76,7 @@ def load_sessions(state_file):
             or not SESSION_LINE.fullmatch("session id: " + record["session_id"])
             or not isinstance(record.get("cwd"), str)
             or not isinstance(record.get("skip_git_repo_check"), bool)
+            or not isinstance(record.get("result_file", ""), str)
         ):
             raise ValueError(f"invalid session record for task {task!r}")
     return sessions
@@ -105,6 +111,21 @@ def edit_sessions(state_file):
         finally:
             if temporary_path is not None:
                 temporary_path.unlink(missing_ok=True)
+
+
+def status_line(record):
+    """Return the first non-empty line of the task's result file, or '-'."""
+    path = record.get("result_file")
+    if not path:
+        return "-"
+    try:
+        with open(path, encoding="utf-8", errors="replace") as source:
+            for line in source:
+                if line.strip():
+                    return line.strip()
+    except OSError:
+        pass
+    return "-"
 
 
 def task_record(sessions, task):
@@ -178,10 +199,12 @@ def main():
         sessions = load_sessions(state_file)
         if action == "list":
             for task, record in sorted(sessions.items()):
-                print(f"{task}\t{record['session_id']}\t{record['cwd']}")
+                print(f"{task}\t{record['session_id']}\t{record['cwd']}\t{status_line(record)}")
             return 0
         if action == "show":
-            print(json.dumps(task_record(sessions, args.task), ensure_ascii=False, indent=2))
+            record = dict(task_record(sessions, args.task))
+            record["status"] = status_line(record)
+            print(json.dumps(record, ensure_ascii=False, indent=2))
             return 0
 
         command = ["codex", "exec"]
@@ -189,7 +212,10 @@ def main():
         run_directory = cwd
         session_id = None
         skip_git_repo_check = args.skip_git_repo_check
+        result_file = None
         if action == "start":
+            if args.result_file is not None:
+                result_file = str(args.result_file.expanduser().resolve())
             require_new_task(sessions, args.task)
             if args.cwd is not None:
                 cwd = args.cwd.expanduser().resolve()
@@ -200,6 +226,7 @@ def main():
             if record and record["session_id"].lower() == session_id:
                 cwd = run_directory = Path(record["cwd"])
                 skip_git_repo_check = skip_git_repo_check or record["skip_git_repo_check"]
+                result_file = record.get("result_file")
 
         command.append(FULL_ACCESS)
         if action == "start" and args.cwd is not None:
@@ -231,6 +258,8 @@ def main():
                     "cwd": str(cwd),
                     "skip_git_repo_check": skip_git_repo_check,
                 }
+                if result_file:
+                    latest[args.task]["result_file"] = result_file
 
         return run_codex(command, run_directory, session_id, save_session)
     except (OSError, ValueError) as error:
